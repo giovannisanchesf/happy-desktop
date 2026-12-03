@@ -89,13 +89,14 @@ interface Options<T> {
      * time equals the stored one, and takes a time ahead of its clock as its
      * own current time, so a repeat can land after another device's change and
      * silently reverse it. A request that ends without an answer may still have
-     * applied, so it is settled by reading the daemon, never by sending it
+     * applied, so it is settled by reading its key back, never by sending it
      * again. A change still waiting goes only while the daemon holds the
      * version it was made on, `admit` accepts it, and the connection's person
-     * is the one who made it; it carries no time of its own, so the daemon
-     * orders it by arrival and a device clock running behind cannot make it
-     * stale. Waiting changes live only in memory: what the window keeps is
-     * the daemon's confirmed settings.
+     * is the one who made it. It carries the time the person made it, so a
+     * change made after it elsewhere wins even when that one reaches the daemon
+     * first; a clock running far behind can make it lose to an earlier change
+     * instead, and it then settles as `failed`. Waiting changes live only in
+     * memory: what the window keeps is the daemon's confirmed settings.
      */
     readonly writeOnce?: {
         /** Whether a waiting change to `key` may go now; refused, it is withdrawn unsent. */
@@ -589,8 +590,8 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
     /**
      * `writeOnce`: sends each waiting change once, oldest first, and only while
      * it still stands on what the daemon holds. A request that ends without an
-     * answer is never sent again: the daemon is read, and what it holds then
-     * settles the change.
+     * answer is never sent again: its key is read back, and what the daemon
+     * holds then settles the change.
      */
     const flushOnce = async (
         connectionId: string,
@@ -629,7 +630,11 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
             try {
                 const response = await follower.source.client.saveUserSetting(
                     write.key,
-                    { value: write.value, mutationId: write.mutationId },
+                    {
+                        value: write.value,
+                        updatedAt: write.updatedAt,
+                        mutationId: write.mutationId,
+                    },
                     { signal: follower.signal },
                 );
                 if (record.ownerGeneration === ownerGeneration && record.support === "supported") {
@@ -661,7 +666,50 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
                 continue;
             }
             attempt.failure = failure;
-            await settingsRead(connectionId, follower).catch(() => undefined);
+            // Only this key is read back, and only a version newer than the one
+            // held is taken. The follower's own state is left alone: confirming
+            // the person again, or putting a whole read in place, would turn away
+            // or overwrite a change that arrives while this read is out.
+            const answer = await happyAgentSyncRead(
+                follower.signal,
+                async () => {
+                    const owner = options.requireOwnerIdentity
+                        ? (await follower.source.client.getProfile({ signal: follower.signal }))
+                              .profile.userId
+                        : record.owner;
+                    try {
+                        const response = await follower.source.client.getUserSettings({
+                            signal: follower.signal,
+                        });
+                        return { owner, settings: response.settings };
+                    } catch (error) {
+                        if (error instanceof HappyAgentApiError && error.status === 404)
+                            return { owner, settings: undefined };
+                        throw error;
+                    }
+                },
+                () => undefined,
+            ).catch(() => undefined);
+            if (!answer || follower.signal.aborted) return;
+            if (record.ownerGeneration !== ownerGeneration || record.support !== "supported")
+                continue;
+            if (answer.owner !== record.owner) {
+                // Someone else is signed in now. Nothing more goes, and nothing
+                // read for them is taken, until the follower reads who it is and
+                // settles what was left for the person before.
+                follower.ownerConfirmed = false;
+                commit(connectionId);
+                return;
+            }
+            if (answer.settings === undefined) {
+                supportLose(connectionId, record);
+                commit(connectionId);
+                return;
+            }
+            const read = answer.settings.find((setting) => setting.key === write.key);
+            if (read) settingTake(record, read);
+            attemptSettle(connectionId, record, write.mutationId);
+            commit(connectionId);
         }
     };
     const settingsRead = async (connectionId: string, follower: Follower): Promise<void> => {

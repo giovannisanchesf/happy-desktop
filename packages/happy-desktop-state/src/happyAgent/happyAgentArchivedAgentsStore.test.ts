@@ -57,6 +57,35 @@ function clientCounted(
     return { client, requests };
 }
 
+/**
+ * Holds this window's next read of the person's settings once armed: the
+ * daemon answers it at once, and the answer arrives only on release, so a
+ * change made in between is newer than what the read reports.
+ */
+function readHeld(daemon: FakeHappyAgentDaemon) {
+    let armed = false;
+    let answered = false;
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    return {
+        arm: () => {
+            armed = true;
+        },
+        answered: () => answered,
+        release: () => release(),
+        async getUserSettings(...args: Parameters<HappyAgentClient["getUserSettings"]>) {
+            const answer = await daemon.client.getUserSettings(...args);
+            if (!armed) return answer;
+            armed = false;
+            answered = true;
+            await released;
+            return answer;
+        },
+    };
+}
+
 /** One window's put-away conversations, following the person's settings on `daemon`. */
 function windowOpen(
     daemon: FakeHappyAgentDaemon,
@@ -65,6 +94,7 @@ function windowOpen(
         readonly listed?: (agentId: HappyAgentSessionId) => boolean;
         readonly persistence?: HappyAgentUserSettingsPersistence;
         readonly following?: boolean;
+        readonly now?: () => number;
     } = {},
 ) {
     const connection = connectHappyAgent({
@@ -78,6 +108,7 @@ function windowOpen(
         agentListed: (connectionId, agentId) =>
             connectionId === CONNECTION && (options.listed?.(agentId) ?? true),
         ...(options.persistence ? { persistence: options.persistence } : {}),
+        ...(options.now ? { now: options.now } : {}),
     });
     const follow = (): void => {
         stops.push(
@@ -119,9 +150,9 @@ it("puts a conversation away and back as the person's own setting, never touchin
     expect(away(store).agents.size).toBe(0);
     await vi.waitFor(() => expect(away(other.store).agents.size).toBe(0));
 
-    // One request per change, carrying no device time: the daemon orders it.
+    // One request per change, each carrying the time the person made it.
     expect(requests.map(({ request }) => request.value)).toEqual([{ archived: true }, null]);
-    expect(requests.every(({ request }) => request.updatedAt === undefined)).toBe(true);
+    expect(requests.every(({ request }) => typeof request.updatedAt === "number")).toBe(true);
     // The conversation itself is never archived, stopped, or changed.
     expect(daemon.callCount("archiveAgent")).toBe(0);
     expect(daemon.callCount("unarchiveAgent")).toBe(0);
@@ -172,34 +203,6 @@ it("settles a change whose answer was lost by reading the daemon, never by sendi
     await vi.waitFor(() => expect(daemon.callCount("getDesktopBootstrap")).toBeGreaterThan(boots));
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(requests).toHaveLength(1);
-});
-
-it("never brings back what another device restored while this window's answer was lost", async () => {
-    const daemon = daemonOpen();
-    let lose = true;
-    const { client, requests } = clientCounted(daemon, async (...args) => {
-        const answer = await daemon.client.saveUserSetting(...args);
-        if (!lose) return answer;
-        lose = false;
-        // The phone shows the conversation again at the very same time, while
-        // this window never hears that its own change applied.
-        await daemon.client.saveUserSetting(args[0], {
-            value: null,
-            updatedAt: answer.setting.updatedAt ?? undefined,
-            mutationId: "phone",
-        });
-        throw new TypeError("The request timed out.");
-    });
-    const { store } = windowOpen(daemon, { client });
-    await vi.waitFor(() => expect(away(store).ready).toBe(true));
-
-    expect(await store.agentsArchivedUpdate(CONNECTION, [ALPHA], true)).toEqual(
-        new Map([[ALPHA, { type: "superseded" }]]),
-    );
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(requests).toHaveLength(1);
-    expect(heldValue(daemon, ALPHA)).toBeNull();
-    expect(away(store).agents.size).toBe(0);
 });
 
 it("reports a change that never reached the daemon as failed, and does not send it again", async () => {
@@ -368,6 +371,147 @@ it("keeps a change on this device when the daemon turns out to have no user sett
         new Map([[ALPHA, { type: "savedOnDevice" }]]),
     );
     expect(away(store).agents).toEqual(new Set([ALPHA]));
+});
+
+/**
+ * A window whose first change to ALPHA applies but loses its answer; the read
+ * that settles it is held until the test releases it.
+ */
+function windowLosingAnswer(
+    daemon: FakeHappyAgentDaemon,
+    lost: (
+        answer: Awaited<ReturnType<HappyAgentClient["saveUserSetting"]>>,
+    ) => Promise<unknown> | void = () => undefined,
+) {
+    const read = readHeld(daemon);
+    let lose = true;
+    const { client: counted, requests } = clientCounted(daemon, async (...args) => {
+        const answer = await daemon.client.saveUserSetting(...args);
+        if (!lose) return answer;
+        lose = false;
+        read.arm();
+        await lost(answer);
+        throw new TypeError("The request timed out.");
+    });
+    const client = { ...counted, getUserSettings: read.getUserSettings } as HappyAgentClient;
+    return { read, requests, ...windowOpen(daemon, { client }) };
+}
+
+it("never brings back what another device restored while this window's answer was lost", async () => {
+    const daemon = daemonOpen();
+    // The phone shows the conversation again at the very same time, while
+    // this window never hears back from its own request.
+    const { read, requests, store } = windowLosingAnswer(daemon, (answer) =>
+        daemon.client.saveUserSetting(keyOf(ALPHA), {
+            value: null,
+            updatedAt: answer.setting.updatedAt ?? undefined,
+            mutationId: "phone",
+        }),
+    );
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+
+    // Its own echo tells it the change applied; the phone's came after it.
+    expect(await store.agentsArchivedUpdate(CONNECTION, [ALPHA], true)).toEqual(
+        new Map([[ALPHA, { type: "saved" }]]),
+    );
+    read.release();
+    await vi.waitFor(() => expect(away(store).agents.size).toBe(0));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(requests).toHaveLength(1);
+    expect(heldValue(daemon, ALPHA)).toBeNull();
+    expect(away(store).agents.size).toBe(0);
+});
+
+it("keeps another device's change that lands while a lost answer is being read back", async () => {
+    const daemon = daemonOpen();
+    const { read, requests, store } = windowLosingAnswer(daemon);
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+
+    const archiving = store.agentsArchivedUpdate(CONNECTION, [ALPHA], true);
+    await vi.waitFor(() => expect(read.answered()).toBe(true));
+    // The phone brings it back after the daemon answered the read, and the
+    // window shows that at once, with the read still out.
+    await daemon.client.saveUserSetting(keyOf(ALPHA), { value: null, mutationId: "phone" });
+    await vi.waitFor(() => expect(away(store).agents.size).toBe(0));
+    read.release();
+
+    expect(await archiving).toEqual(new Map([[ALPHA, { type: "saved" }]]));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // The read's older answer does not put it away again.
+    expect(away(store).agents.size).toBe(0);
+    expect(heldValue(daemon, ALPHA)).toBeNull();
+    expect(requests).toHaveLength(1);
+});
+
+it("keeps another device's change over an older read-back that holds a clear", async () => {
+    const daemon = daemonOpen();
+    await daemon.client.saveUserSetting(keyOf(ALPHA), { value: { archived: true } });
+    const { read, requests, store } = windowLosingAnswer(daemon);
+    await vi.waitFor(() => expect(away(store).agents).toEqual(new Set([ALPHA])));
+
+    const restoring = store.agentsArchivedUpdate(CONNECTION, [ALPHA], false);
+    await vi.waitFor(() => expect(read.answered()).toBe(true));
+    // The read holds the clear; the phone puts it away again before it arrives.
+    await daemon.client.saveUserSetting(keyOf(ALPHA), {
+        value: { archived: true },
+        mutationId: "phone",
+    });
+    await vi.waitFor(() => expect(away(store).agents).toEqual(new Set([ALPHA])));
+    read.release();
+
+    expect(await restoring).toEqual(new Map([[ALPHA, { type: "saved" }]]));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(away(store).agents).toEqual(new Set([ALPHA]));
+    expect(heldValue(daemon, ALPHA)).toEqual({ archived: true });
+    expect(requests).toHaveLength(1);
+});
+
+it("sends nothing more once the read-back finds someone else signed in", async () => {
+    const daemon = daemonOpen("alice");
+    // Bob signs in on this connection as Alice's answer is lost.
+    const { read, requests, store } = windowLosingAnswer(daemon, () =>
+        daemon.profileSet({ userId: "bob" }),
+    );
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+
+    const archiving = store.agentsArchivedUpdate(CONNECTION, [ALPHA], true);
+    await vi.waitFor(() => expect(read.answered()).toBe(true));
+    // Alice's change did apply, as its echo says.
+    expect(await archiving).toEqual(new Map([[ALPHA, { type: "saved" }]]));
+    read.release();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // A change made now waits for the window to learn who is signed in.
+    const later = store.agentsArchivedUpdate(CONNECTION, [BETA], true);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(requests).toHaveLength(1);
+
+    daemon.daemonReplace();
+    expect(await later).toEqual(new Map([[BETA, { type: "withdrawn", reason: "ownerChanged" }]]));
+    expect(requests).toHaveLength(1);
+});
+
+it("lets a change made after this one elsewhere win, even when it reaches the daemon first", async () => {
+    const daemon = daemonOpen();
+    const touched = Date.now() - 10_000;
+    const { client, requests } = clientCounted(daemon, async (...args) => {
+        // Five seconds after this window's touch the phone brought it back,
+        // and its request reaches the daemon before this one.
+        await daemon.client.saveUserSetting(args[0], {
+            value: null,
+            updatedAt: touched + 5_000,
+            mutationId: "phone",
+        });
+        return daemon.client.saveUserSetting(...args);
+    });
+    const { store } = windowOpen(daemon, { client, now: () => touched });
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+
+    expect(await store.agentsArchivedUpdate(CONNECTION, [ALPHA], true)).toEqual(
+        new Map([[ALPHA, { type: "superseded" }]]),
+    );
+    expect(heldValue(daemon, ALPHA)).toBeNull();
+    expect(away(store).agents.size).toBe(0);
+    expect(requests.map(({ request }) => request.updatedAt)).toEqual([touched]);
 });
 
 it("answers a batch conversation by conversation", async () => {
