@@ -95,12 +95,14 @@ function windowOpen(
         readonly persistence?: HappyAgentUserSettingsPersistence;
         readonly following?: boolean;
         readonly now?: () => number;
+        /** What the connection itself reads through, its bootstrap above all. */
+        readonly connectionClient?: HappyAgentClient;
     } = {},
 ) {
     const connection = connectHappyAgent({
         endpoint: "http://happy-agent.test/",
         token: "token",
-        client: daemon.client,
+        client: options.connectionClient ?? daemon.client,
         wait: () => new Promise((resolve) => setTimeout(resolve, 0)),
     });
     connections.push(connection);
@@ -512,6 +514,197 @@ it("lets a change made after this one elsewhere win, even when it reaches the da
     expect(heldValue(daemon, ALPHA)).toBeNull();
     expect(away(store).agents.size).toBe(0);
     expect(requests.map(({ request }) => request.updatedAt)).toEqual([touched]);
+});
+
+/**
+ * A window whose next full read of the person's settings is served by the
+ * daemon at once but held until released: a profile change makes the follower
+ * read everything again, and that read is the one held.
+ */
+function windowWithOlderFullRead(
+    daemon: FakeHappyAgentDaemon,
+    save: (
+        serve: () => Promise<void>,
+        ...args: Parameters<HappyAgentClient["saveUserSetting"]>
+    ) => ReturnType<HappyAgentClient["saveUserSetting"]>,
+) {
+    let holding = false;
+    let readingBack = false;
+    let served!: () => void;
+    const fullReadServed = new Promise<void>((resolve) => {
+        served = resolve;
+    });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    // Asks for a full read that the daemon answers before what follows.
+    const serve = async (): Promise<void> => {
+        holding = true;
+        const { profile } = await daemon.client.getProfile();
+        await daemon.client.deleteProfilePhoto({ ifMatch: profile.version });
+        await fullReadServed;
+    };
+    const { client: counted, requests } = clientCounted(daemon, (...args) => save(serve, ...args));
+    const client = {
+        ...counted,
+        async getUserSettings(...args: Parameters<HappyAgentClient["getUserSettings"]>) {
+            const answer = await daemon.client.getUserSettings(...args);
+            if (readingBack) {
+                // The older full read lands first, then this read-back.
+                readingBack = false;
+                release();
+                await new Promise((resolve) => setTimeout(resolve, 20));
+                return answer;
+            }
+            if (!holding) return answer;
+            holding = false;
+            served();
+            await released;
+            return answer;
+        },
+    } as HappyAgentClient;
+    return {
+        release: () => release(),
+        // The next read of the settings is a lost change's read-back.
+        readBackAfterFullRead: () => {
+            readingBack = true;
+        },
+        requests,
+        ...windowOpen(daemon, { client }),
+    };
+}
+
+it("lets a lost change's own read-back settle it, not a full read served before it applied", async () => {
+    const daemon = daemonOpen("alice");
+    let held!: { readBackAfterFullRead: () => void };
+    const window = windowWithOlderFullRead(daemon, async (serve, ...args) => {
+        await serve();
+        await daemon.client.saveUserSetting(...args);
+        // The answer is lost; the older full read lands while the change is read back.
+        held.readBackAfterFullRead();
+        throw new TypeError("The request timed out.");
+    });
+    held = window;
+    const { requests, store } = window;
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+
+    expect(await store.agentsArchivedUpdate(CONNECTION, [ALPHA], true)).toEqual(
+        new Map([[ALPHA, { type: "saved" }]]),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(heldValue(daemon, ALPHA)).toEqual({ archived: true });
+    expect(away(store).agents).toEqual(new Set([ALPHA]));
+    expect(requests).toHaveLength(1);
+});
+
+it("keeps a change made on an answered one through a full read served before it", async () => {
+    const daemon = daemonOpen("alice");
+    let first = true;
+    const { release, requests, store } = windowWithOlderFullRead(daemon, async (serve, ...args) => {
+        if (first) {
+            first = false;
+            await serve();
+        }
+        return daemon.client.saveUserSetting(...args);
+    });
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+
+    // Put away, answered while the older full read is out.
+    expect(await store.agentsArchivedUpdate(CONNECTION, [ALPHA], true)).toEqual(
+        new Map([[ALPHA, { type: "saved" }]]),
+    );
+    // Brought back while that read is still out: it waits for the person to be confirmed.
+    const restoring = store.agentsArchivedUpdate(CONNECTION, [ALPHA], false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(requests).toHaveLength(1);
+    release();
+
+    expect(await restoring).toEqual(new Map([[ALPHA, { type: "saved" }]]));
+    expect(heldValue(daemon, ALPHA)).toBeNull();
+    expect(away(store).agents.size).toBe(0);
+    expect(requests).toHaveLength(2);
+});
+
+it("keeps a change made on an answered one through a reconnect's bootstrap served before it", async () => {
+    const daemon = daemonOpen("alice");
+    let releaseSave!: () => void;
+    const saveHeld = new Promise<void>((resolve) => {
+        releaseSave = resolve;
+    });
+    let first = true;
+    const { client, requests } = clientCounted(daemon, async (...args) => {
+        if (first) {
+            first = false;
+            await saveHeld;
+        }
+        return daemon.client.saveUserSetting(...args);
+    });
+    // The reconnect's bootstrap is served at once and arrives only on release.
+    let holding = false;
+    let answered = false;
+    let releaseBootstrap!: () => void;
+    const bootstrapHeld = new Promise<void>((resolve) => {
+        releaseBootstrap = resolve;
+    });
+    const connectionClient = {
+        ...daemon.client,
+        async getDesktopBootstrap(...args: Parameters<HappyAgentClient["getDesktopBootstrap"]>) {
+            const answer = await daemon.client.getDesktopBootstrap(...args);
+            if (!holding) return answer;
+            holding = false;
+            answered = true;
+            await bootstrapHeld;
+            return answer;
+        },
+    } as HappyAgentClient;
+    const { store } = windowOpen(daemon, { client, connectionClient });
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+
+    const archiving = store.agentsArchivedUpdate(CONNECTION, [ALPHA], true);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    // The connection drops and comes back while the change is out.
+    holding = true;
+    daemon.daemonReplace();
+    await vi.waitFor(() => expect(answered).toBe(true));
+    releaseSave();
+    expect(await archiving).toEqual(new Map([[ALPHA, { type: "saved" }]]));
+    // Brought back before the bootstrap arrives: it waits for the connection.
+    const restoring = store.agentsArchivedUpdate(CONNECTION, [ALPHA], false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    releaseBootstrap();
+
+    expect(await restoring).toEqual(new Map([[ALPHA, { type: "saved" }]]));
+    expect(heldValue(daemon, ALPHA)).toBeNull();
+    expect(away(store).agents.size).toBe(0);
+    expect(requests).toHaveLength(2);
+});
+
+it("drops what a full read begun after it no longer holds", async () => {
+    const daemon = daemonOpen("alice");
+    let forget = false;
+    const { client: counted } = clientCounted(daemon);
+    // A daemon that, from some point on, holds nothing for ALPHA, as a new
+    // installation behind the same connection would.
+    const client = {
+        ...counted,
+        async getUserSettings(...args: Parameters<HappyAgentClient["getUserSettings"]>) {
+            const answer = await daemon.client.getUserSettings(...args);
+            return forget
+                ? { ...answer, settings: answer.settings.filter(({ key }) => key !== keyOf(ALPHA)) }
+                : answer;
+        },
+    } as HappyAgentClient;
+    const { store } = windowOpen(daemon, { client });
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+    expect(await store.agentsArchivedUpdate(CONNECTION, [ALPHA], true)).toEqual(
+        new Map([[ALPHA, { type: "saved" }]]),
+    );
+
+    forget = true;
+    const { profile } = await daemon.client.getProfile();
+    await daemon.client.deleteProfilePhoto({ ifMatch: profile.version });
+    await vi.waitFor(() => expect(away(store).agents.size).toBe(0));
 });
 
 it("answers a batch conversation by conversation", async () => {

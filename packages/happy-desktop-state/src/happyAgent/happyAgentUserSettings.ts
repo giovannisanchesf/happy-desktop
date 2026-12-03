@@ -95,8 +95,12 @@ interface Options<T> {
      * is the one who made it. It carries the time the person made it, so a
      * change made after it elsewhere wins even when that one reaches the daemon
      * first; a clock running far behind can make it lose to an earlier change
-     * instead, and it then settles as `failed`. Waiting changes live only in
-     * memory: what the window keeps is the daemon's confirmed settings.
+     * instead, and it then settles as `failed`. A full read of the person's
+     * settings, which can be served before a change applies and arrive after it,
+     * decides only what reached the window before the read began: it neither
+     * takes back a newer entry nor settles a change whose request was still out
+     * then. Waiting changes live only in memory: what the window keeps is the
+     * daemon's confirmed settings.
      */
     readonly writeOnce?: {
         /** Whether a waiting change to `key` may go now; refused, it is withdrawn unsent. */
@@ -117,10 +121,22 @@ interface ConnectionRecord<T> {
     settings: Map<string, StoredUserSetting>;
     writes: Map<string, HappyAgentUserSettingsWrite>;
     /**
-     * `writeOnce` changes sent and not yet settled, by mutation id, with the
-     * failure that left one without an answer until the daemon is read.
+     * `writeOnce` changes sent and not yet settled, by mutation id: the moment
+     * their request ended, absent while it is out, and the failure that left
+     * one without an answer until its key is read back.
      */
-    attempts: Map<string, { readonly write: HappyAgentUserSettingsWrite; failure?: unknown }>;
+    attempts: Map<
+        string,
+        { readonly write: HappyAgentUserSettingsWrite; ended?: number; failure?: unknown }
+    >;
+    /**
+     * This window's own clock of what it learned, so a full read can tell what
+     * reached the window after the read began: it counts every change taken
+     * into `settings` and every request that ended.
+     */
+    moment: number;
+    /** When each key's held entry, or its removal, was taken, on `moment`. */
+    taken: Map<string, number>;
     readError?: UserError;
     saveError?: UserError;
 }
@@ -132,8 +148,6 @@ interface Follower {
     flushing: boolean;
     readFailed: boolean;
     ownerConfirmed: boolean;
-    /** The `writeOnce` change whose request is out now, by mutation id. */
-    sending?: string;
 }
 
 function writeFailureOf(error: unknown): "unsupported" | "retry" | "refused" {
@@ -171,6 +185,8 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
             settings: new Map(),
             writes: new Map(),
             attempts: new Map(),
+            moment: 0,
+            taken: new Map(),
         };
     }
     function choicesOf(record: ConnectionRecord<T>): T {
@@ -401,12 +417,18 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
     const settingTake = (record: ConnectionRecord<T>, setting: UserSetting): void => {
         if (!options.keyAccept(setting.key)) return;
         if (setting.version === null) {
-            record.settings.delete(setting.key);
+            if (record.settings.delete(setting.key)) record.taken.set(setting.key, ++record.moment);
             return;
         }
         const current = record.settings.get(setting.key);
         if (current && current.version >= setting.version) return;
         record.settings.set(setting.key, setting);
+        record.taken.set(setting.key, ++record.moment);
+    };
+    /** Whether a `writeOnce` change to `key` was sent and is not settled yet. */
+    const attemptOut = (record: ConnectionRecord<T>, key: string): boolean => {
+        for (const { write } of record.attempts.values()) if (write.key === key) return true;
+        return false;
     };
     const deviceImport = (connectionId: string, record: ConnectionRecord<T>): void => {
         for (const [key, value] of options.encode(record.device)) {
@@ -419,6 +441,7 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
         if (record.support === "supported") record.device = choicesOf(record);
         record.support = "unsupported";
         record.settings.clear();
+        record.taken.clear();
         // What was waiting or out is in the device's copy now.
         writesSettle(connectionId, record, { type: "savedOnDevice" });
     };
@@ -426,6 +449,8 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
         connectionId: string,
         settings: readonly StoredUserSetting[] | undefined,
         owner: string | null | undefined,
+        /** For `writeOnce`, the `moment` this full read began at. */
+        began?: number,
     ): void => {
         const record = recordEnsure(connectionId);
         if (owner !== undefined) {
@@ -433,6 +458,7 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
             if (record.owner !== undefined && record.owner !== owner) {
                 writesSettle(connectionId, record, { type: "withdrawn", reason: "ownerChanged" });
                 record.settings.clear();
+                record.taken.clear();
                 record.device = options.empty;
                 delete record.saveError;
             }
@@ -445,28 +471,48 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
         }
         const wasSupported = record.support === "supported";
         record.support = "supported";
-        record.settings.clear();
-        for (const setting of settings) settingTake(record, setting);
-        if (options.writeOnce) {
-            // A full read is the daemon's answer to every change sent before
-            // it that is still unsettled, but not to the one whose request is
-            // out now: that request answers for itself.
-            const sending = followers.get(connectionId)?.sending;
-            for (const mutationId of record.attempts.keys())
-                if (mutationId !== sending) attemptSettle(connectionId, record, mutationId);
-            const sendingKey =
-                sending === undefined ? undefined : record.attempts.get(sending)?.write.key;
+        if (options.writeOnce && began !== undefined) {
+            // The read decides everything the window took before it began, so a
+            // key it no longer holds goes. What reached the window after it
+            // began is newer than the read may know: an entry stays unless the
+            // read holds a newer version, and a removal stays removed.
+            const later = new Map<string, StoredUserSetting | undefined>();
+            for (const [key, moment] of record.taken)
+                if (moment > began) later.set(key, record.settings.get(key));
+            const moment = ++record.moment;
+            record.settings.clear();
+            record.taken.clear();
+            for (const setting of settings) {
+                if (!options.keyAccept(setting.key)) continue;
+                record.settings.set(setting.key, setting);
+                record.taken.set(setting.key, moment);
+            }
+            for (const [key, held] of later) {
+                const read = record.settings.get(key);
+                if (held && read && read.version > held.version) continue;
+                if (held) record.settings.set(key, held);
+                else record.settings.delete(key);
+                record.taken.set(key, moment);
+            }
+            // It answers for every change whose request had ended before it
+            // began; one still out, or one that ended after, answers for itself.
+            for (const [mutationId, attempt] of record.attempts)
+                if (attempt.ended !== undefined && attempt.ended <= began)
+                    attemptSettle(connectionId, record, mutationId);
             // A waiting change made on a version the daemon has since moved
-            // past lost to whatever moved it; one stacked on the change still
-            // out waits for that change's answer.
+            // past lost to whatever moved it; one stacked on a change not yet
+            // settled waits for that change's answer.
             for (const write of record.writes.values())
                 if (
-                    write.key !== sendingKey &&
+                    !attemptOut(record, write.key) &&
                     (record.settings.get(write.key)?.version ?? null) !== write.base
                 ) {
                     record.writes.delete(write.key);
                     options.writeOnce.settled(connectionId, write, { type: "superseded" });
                 }
+        } else {
+            record.settings.clear();
+            for (const setting of settings) settingTake(record, setting);
         }
         const migrated =
             owner !== undefined ? options.deviceMigrate?.(connectionId, owner) : undefined;
@@ -490,14 +536,12 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
                 attemptSettle(connectionId, record, mutationId);
             else {
                 // Someone else's change to a key with one of ours waiting
-                // decides it, unless ours is stacked on a change still out.
+                // decides it, unless ours is stacked on a change not yet settled.
                 const waiting = record.writes.get(setting.key);
-                const sending = followers.get(connectionId)?.sending;
                 if (
                     waiting &&
                     waiting.mutationId !== mutationId &&
-                    (sending === undefined ||
-                        record.attempts.get(sending)?.write.key !== setting.key) &&
+                    !attemptOut(record, setting.key) &&
                     (record.settings.get(setting.key)?.version ?? null) !== waiting.base
                 ) {
                     record.writes.delete(setting.key);
@@ -624,11 +668,18 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
                 continue;
             }
             const ownerGeneration = record.ownerGeneration;
-            record.attempts.set(write.mutationId, { write });
-            follower.sending = write.mutationId;
+            const attempt: {
+                readonly write: HappyAgentUserSettingsWrite;
+                ended?: number;
+                failure?: unknown;
+            } = {
+                write,
+            };
+            record.attempts.set(write.mutationId, attempt);
+            let response: Awaited<ReturnType<HappyAgentClient["saveUserSetting"]>> | undefined;
             let failure: unknown;
             try {
-                const response = await follower.source.client.saveUserSetting(
+                response = await follower.source.client.saveUserSetting(
                     write.key,
                     {
                         value: write.value,
@@ -637,16 +688,19 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
                     },
                     { signal: follower.signal },
                 );
+            } catch (error) {
+                failure = error;
+            }
+            // Marked even when the window stopped following, so a full read
+            // begun after this moment can still settle it.
+            attempt.ended = ++record.moment;
+            if (response) {
                 if (record.ownerGeneration === ownerGeneration && record.support === "supported") {
                     settingTake(record, response.setting);
                     attemptSettle(connectionId, record, write.mutationId);
                     commit(connectionId);
                 }
                 continue;
-            } catch (error) {
-                failure = error;
-            } finally {
-                if (follower.sending === write.mutationId) delete follower.sending;
             }
             if (follower.signal.aborted) return;
             if (record.ownerGeneration !== ownerGeneration) continue;
@@ -656,8 +710,7 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
                 commit(connectionId);
                 return;
             }
-            const attempt = record.attempts.get(write.mutationId);
-            if (!attempt) continue;
+            if (!record.attempts.has(write.mutationId)) continue;
             if (kind === "refused") {
                 record.attempts.delete(write.mutationId);
                 record.saveError = happyAgentUserError(failure);
@@ -719,6 +772,7 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
         }
         const record = recordEnsure(connectionId);
         const ownerGeneration = record.ownerGeneration;
+        const began = record.moment;
         const current = (): boolean =>
             !follower.signal.aborted &&
             followers.get(connectionId) === follower &&
@@ -757,7 +811,7 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
         if (options.requireOwnerIdentity) follower.ownerConfirmed = response.owner !== undefined;
         delete recordEnsure(connectionId).readError;
         if (options.requireOwnerIdentity && !follower.ownerConfirmed) commit(connectionId);
-        else settingsReplace(connectionId, response.settings, response.owner);
+        else settingsReplace(connectionId, response.settings, response.owner, began);
         flushStart(connectionId);
     };
     const follow = async (connectionId: string, follower: Follower): Promise<void> => {
@@ -782,6 +836,14 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
                 delete recordEnsure(connectionId).readError;
                 if (options.requireOwnerIdentity && !follower.ownerConfirmed) {
                     commit(connectionId);
+                    continue;
+                }
+                // `writeOnce` reads the settings itself rather than take the
+                // bootstrap's: no one can say when the bootstrap was read, and a
+                // full read must know when it began to tell what reached the
+                // window after it.
+                if (options.writeOnce) {
+                    await settingsRead(connectionId, follower);
                     continue;
                 }
                 settingsReplace(
