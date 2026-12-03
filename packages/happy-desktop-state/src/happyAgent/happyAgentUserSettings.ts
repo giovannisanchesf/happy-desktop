@@ -30,7 +30,32 @@ export interface HappyAgentUserSettingsWrite {
     readonly value: UserSettingValue;
     readonly updatedAt: number;
     readonly mutationId: string;
+    /**
+     * With `writeOnce`, the version of the key the change was made on: `null`
+     * when the daemon held nothing for it. The change goes only while the
+     * daemon still holds that version.
+     */
+    readonly base?: string | null;
 }
+/**
+ * What became of one change under `writeOnce`, told once per change.
+ *
+ * - `saved` — the daemon holds what the change asked for.
+ * - `savedOnDevice` — the daemon keeps no user settings, so this device keeps it.
+ * - `superseded` — a later change decided instead: another device's, another
+ *   window's, or a later one made here before this one went.
+ * - `withdrawn` — `notAdmitted`: never sent, because `admit` refused it when it
+ *   was due; `ownerChanged`: the connection's person changed, or its sign-in
+ *   ended, before it settled, so nothing here can answer for it any more.
+ * - `failed` — the daemon refused it, or a request that ended without an
+ *   answer turned out, on reading the daemon, not to have applied.
+ */
+export type HappyAgentUserSettingsWriteOutcome =
+    | { readonly type: "saved" }
+    | { readonly type: "savedOnDevice" }
+    | { readonly type: "superseded" }
+    | { readonly type: "withdrawn"; readonly reason: "notAdmitted" | "ownerChanged" }
+    | { readonly type: "failed"; readonly error: UserError };
 export interface HappyAgentUserSettingsSource {
     readonly client: Pick<HappyAgentClient, "getUserSettings" | "saveUserSetting" | "getProfile">;
     readonly sync: HappyAgentSync;
@@ -58,6 +83,30 @@ interface Options<T> {
     readonly deviceImportUpdatedAt?: number;
     /** Never replay another cached owner's writes before this source identifies its current user. */
     readonly requireOwnerIdentity?: boolean;
+    /**
+     * Sends each change at most once, for preferences where sending one again
+     * can undo a newer change made elsewhere: the daemon applies a repeat whose
+     * time equals the stored one, and takes a time ahead of its clock as its
+     * own current time, so a repeat can land after another device's change and
+     * silently reverse it. A request that ends without an answer may still have
+     * applied, so it is settled by reading the daemon, never by sending it
+     * again. A change still waiting goes only while the daemon holds the
+     * version it was made on, `admit` accepts it, and the connection's person
+     * is the one who made it; it carries no time of its own, so the daemon
+     * orders it by arrival and a device clock running behind cannot make it
+     * stale. Waiting changes live only in memory: what the window keeps is
+     * the daemon's confirmed settings.
+     */
+    readonly writeOnce?: {
+        /** Whether a waiting change to `key` may go now; refused, it is withdrawn unsent. */
+        readonly admit: (connectionId: string, key: string) => boolean;
+        /** Told what became of each change, once. */
+        readonly settled: (
+            connectionId: string,
+            write: HappyAgentUserSettingsWrite,
+            outcome: HappyAgentUserSettingsWriteOutcome,
+        ) => void;
+    };
 }
 interface ConnectionRecord<T> {
     support: "unknown" | "supported" | "unsupported";
@@ -66,6 +115,11 @@ interface ConnectionRecord<T> {
     device: T;
     settings: Map<string, StoredUserSetting>;
     writes: Map<string, HappyAgentUserSettingsWrite>;
+    /**
+     * `writeOnce` changes sent and not yet settled, by mutation id, with the
+     * failure that left one without an answer until the daemon is read.
+     */
+    attempts: Map<string, { readonly write: HappyAgentUserSettingsWrite; failure?: unknown }>;
     readError?: UserError;
     saveError?: UserError;
 }
@@ -77,6 +131,8 @@ interface Follower {
     flushing: boolean;
     readFailed: boolean;
     ownerConfirmed: boolean;
+    /** The `writeOnce` change whose request is out now, by mutation id. */
+    sending?: string;
 }
 
 function writeFailureOf(error: unknown): "unsupported" | "retry" | "refused" {
@@ -113,12 +169,14 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
             device: options.empty,
             settings: new Map(),
             writes: new Map(),
+            attempts: new Map(),
         };
     }
     function choicesOf(record: ConnectionRecord<T>): T {
         if (record.support !== "supported") return record.device;
         const values = new Map<string, UserSettingValue>();
         for (const [key, setting] of record.settings) values.set(key, setting.value);
+        for (const { write } of record.attempts.values()) values.set(write.key, write.value);
         for (const [key, write] of record.writes) values.set(key, write.value);
         return options.decode(values);
     }
@@ -155,7 +213,7 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
                         });
                 }
             }
-            if (record.support !== "unsupported") {
+            if (record.support !== "unsupported" && !options.writeOnce) {
                 for (const write of arrayOf(stored["writes"])) {
                     const key = write["key"],
                         updatedAt = write["updatedAt"],
@@ -193,7 +251,9 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
                 ...(record.support === "unknown" ? {} : { userSettings: record.support }),
                 ...(record.owner === undefined ? {} : { owner: record.owner }),
                 ...(record.settings.size > 0 ? { settings: [...record.settings.values()] } : {}),
-                ...(record.writes.size > 0 ? { writes: [...record.writes.values()] } : {}),
+                ...(record.writes.size > 0 && !options.writeOnce
+                    ? { writes: [...record.writes.values()] }
+                    : {}),
             };
         return { connections };
     }
@@ -213,7 +273,7 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
             choices,
             support: record.support,
             online: followers.get(connectionId)?.online ?? false,
-            saving: record.writes.size > 0,
+            saving: record.writes.size > 0 || record.attempts.size > 0,
             ownerConfirmed: followers.get(connectionId)?.ownerConfirmed ?? false,
             ...(record.readError ? { readError: record.readError } : {}),
             ...(record.saveError ? { saveError: record.saveError } : {}),
@@ -262,18 +322,80 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
         }
         return record;
     };
+    const valueSame = (left: UserSettingValue, right: UserSettingValue): boolean =>
+        JSON.stringify(left) === JSON.stringify(right);
     const writeQueue = (
+        connectionId: string,
         record: ConnectionRecord<T>,
         key: string,
         value: UserSettingValue,
         updatedAt = now(),
-    ): void => {
-        record.writes.set(key, {
+    ): HappyAgentUserSettingsWrite => {
+        const write: HappyAgentUserSettingsWrite = {
             key,
             value,
             updatedAt,
             mutationId: globalThis.crypto.randomUUID(),
-        });
+            // Made on the version the daemon is known to hold, even while an
+            // earlier change to the key is out: that one's answer moves this
+            // base along only if it saved what was asked.
+            ...(options.writeOnce ? { base: record.settings.get(key)?.version ?? null } : {}),
+        };
+        const replaced = record.writes.get(key);
+        record.writes.set(key, write);
+        if (replaced) options.writeOnce?.settled(connectionId, replaced, { type: "superseded" });
+        return write;
+    };
+    /**
+     * Settles one `writeOnce` change that was sent, from what the daemon now
+     * holds for its key: the value it asked for is `saved`; the version it was
+     * made on, untouched, means it never applied; anything else came later.
+     */
+    const attemptSettle = (
+        connectionId: string,
+        record: ConnectionRecord<T>,
+        mutationId: string,
+    ): void => {
+        const attempt = record.attempts.get(mutationId);
+        if (!attempt || !record.attempts.delete(mutationId)) return;
+        const { write } = attempt;
+        const held = record.settings.get(write.key);
+        const saved = valueSame(held?.value ?? null, write.value);
+        if (saved && held) {
+            // A change made to the key while this one was out was made on top
+            // of it, so it now stands on the version this one became.
+            const next = record.writes.get(write.key);
+            if (next && next.base === write.base)
+                record.writes.set(write.key, { ...next, base: held.version });
+        }
+        options.writeOnce?.settled(
+            connectionId,
+            write,
+            saved
+                ? { type: "saved" }
+                : (held?.version ?? null) === write.base
+                  ? {
+                        type: "failed",
+                        error: happyAgentUserError(
+                            attempt.failure ?? new Error("The change was not saved."),
+                        ),
+                    }
+                  : { type: "superseded" },
+        );
+    };
+    /** Settles every `writeOnce` change still waiting or out on `record` alike, and drops them. */
+    const writesSettle = (
+        connectionId: string,
+        record: ConnectionRecord<T>,
+        outcome: HappyAgentUserSettingsWriteOutcome,
+    ): void => {
+        const settled = [
+            ...[...record.attempts.values()].map(({ write }) => write),
+            ...record.writes.values(),
+        ];
+        record.attempts.clear();
+        record.writes.clear();
+        for (const write of settled) options.writeOnce?.settled(connectionId, write, outcome);
     };
     const settingTake = (record: ConnectionRecord<T>, setting: UserSetting): void => {
         if (!options.keyAccept(setting.key)) return;
@@ -285,18 +407,19 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
         if (current && current.version >= setting.version) return;
         record.settings.set(setting.key, setting);
     };
-    const deviceImport = (record: ConnectionRecord<T>): void => {
+    const deviceImport = (connectionId: string, record: ConnectionRecord<T>): void => {
         for (const [key, value] of options.encode(record.device)) {
             if (value !== null && !record.settings.has(key) && !record.writes.has(key))
-                writeQueue(record, key, value, options.deviceImportUpdatedAt);
+                writeQueue(connectionId, record, key, value, options.deviceImportUpdatedAt);
         }
         record.device = options.empty;
     };
-    const supportLose = (record: ConnectionRecord<T>): void => {
+    const supportLose = (connectionId: string, record: ConnectionRecord<T>): void => {
         if (record.support === "supported") record.device = choicesOf(record);
         record.support = "unsupported";
         record.settings.clear();
-        record.writes.clear();
+        // What was waiting or out is in the device's copy now.
+        writesSettle(connectionId, record, { type: "savedOnDevice" });
     };
     const settingsReplace = (
         connectionId: string,
@@ -307,7 +430,7 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
         if (owner !== undefined) {
             if (record.owner !== owner) record.ownerGeneration++;
             if (record.owner !== undefined && record.owner !== owner) {
-                record.writes.clear();
+                writesSettle(connectionId, record, { type: "withdrawn", reason: "ownerChanged" });
                 record.settings.clear();
                 record.device = options.empty;
                 delete record.saveError;
@@ -315,7 +438,7 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
             record.owner = owner;
         }
         if (settings === undefined) {
-            supportLose(record);
+            supportLose(connectionId, record);
             commit(connectionId);
             return;
         }
@@ -323,12 +446,33 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
         record.support = "supported";
         record.settings.clear();
         for (const setting of settings) settingTake(record, setting);
+        if (options.writeOnce) {
+            // A full read is the daemon's answer to every change sent before
+            // it that is still unsettled, but not to the one whose request is
+            // out now: that request answers for itself.
+            const sending = followers.get(connectionId)?.sending;
+            for (const mutationId of record.attempts.keys())
+                if (mutationId !== sending) attemptSettle(connectionId, record, mutationId);
+            const sendingKey =
+                sending === undefined ? undefined : record.attempts.get(sending)?.write.key;
+            // A waiting change made on a version the daemon has since moved
+            // past lost to whatever moved it; one stacked on the change still
+            // out waits for that change's answer.
+            for (const write of record.writes.values())
+                if (
+                    write.key !== sendingKey &&
+                    (record.settings.get(write.key)?.version ?? null) !== write.base
+                ) {
+                    record.writes.delete(write.key);
+                    options.writeOnce.settled(connectionId, write, { type: "superseded" });
+                }
+        }
         const migrated =
             owner !== undefined ? options.deviceMigrate?.(connectionId, owner) : undefined;
         if (migrated !== undefined && options.equal(record.device, options.empty))
             record.device = migrated;
         if (!wasSupported || migrated !== undefined) {
-            deviceImport(record);
+            deviceImport(connectionId, record);
         }
         commit(connectionId);
     };
@@ -340,7 +484,29 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
         const record = records.get(connectionId);
         if (!record || record.support !== "supported") return;
         settingTake(record, setting);
-        if (mutationId !== undefined && record.writes.get(setting.key)?.mutationId === mutationId)
+        if (options.writeOnce) {
+            if (mutationId !== undefined && record.attempts.has(mutationId))
+                attemptSettle(connectionId, record, mutationId);
+            else {
+                // Someone else's change to a key with one of ours waiting
+                // decides it, unless ours is stacked on a change still out.
+                const waiting = record.writes.get(setting.key);
+                const sending = followers.get(connectionId)?.sending;
+                if (
+                    waiting &&
+                    waiting.mutationId !== mutationId &&
+                    (sending === undefined ||
+                        record.attempts.get(sending)?.write.key !== setting.key) &&
+                    (record.settings.get(setting.key)?.version ?? null) !== waiting.base
+                ) {
+                    record.writes.delete(setting.key);
+                    options.writeOnce.settled(connectionId, waiting, { type: "superseded" });
+                }
+            }
+        } else if (
+            mutationId !== undefined &&
+            record.writes.get(setting.key)?.mutationId === mutationId
+        )
             record.writes.delete(setting.key);
         commit(connectionId);
     };
@@ -354,7 +520,11 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
         )
             return;
         follower.flushing = true;
-        void flush(connectionId, follower).finally(() => {
+        void (
+            options.writeOnce
+                ? flushOnce(connectionId, follower, options.writeOnce)
+                : flush(connectionId, follower)
+        ).finally(() => {
             follower.flushing = false;
             const record = records.get(connectionId);
             if (
@@ -399,7 +569,7 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
                 if (record.ownerGeneration !== ownerGeneration) continue;
                 const failure = writeFailureOf(error);
                 if (failure === "unsupported") {
-                    supportLose(record);
+                    supportLose(connectionId, record);
                     commit(connectionId);
                     return;
                 }
@@ -414,6 +584,84 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
                 await pause(delay, follower.signal);
                 delay = Math.min(delay * 2, 10_000);
             }
+        }
+    };
+    /**
+     * `writeOnce`: sends each waiting change once, oldest first, and only while
+     * it still stands on what the daemon holds. A request that ends without an
+     * answer is never sent again: the daemon is read, and what it holds then
+     * settles the change.
+     */
+    const flushOnce = async (
+        connectionId: string,
+        follower: Follower,
+        once: NonNullable<Options<T>["writeOnce"]>,
+    ): Promise<void> => {
+        while (
+            !follower.signal.aborted &&
+            follower.online &&
+            (!options.requireOwnerIdentity || follower.ownerConfirmed) &&
+            followers.get(connectionId) === follower
+        ) {
+            const record = records.get(connectionId);
+            if (!record || record.support !== "supported") return;
+            const write = record.writes.values().next().value;
+            if (!write) return;
+            record.writes.delete(write.key);
+            const held = record.settings.get(write.key);
+            const unsent: HappyAgentUserSettingsWriteOutcome | undefined =
+                (held?.version ?? null) !== write.base
+                    ? { type: "superseded" }
+                    : !once.admit(connectionId, write.key)
+                      ? { type: "withdrawn", reason: "notAdmitted" }
+                      : valueSame(held?.value ?? null, write.value)
+                        ? { type: "saved" }
+                        : undefined;
+            if (unsent) {
+                commit(connectionId);
+                once.settled(connectionId, write, unsent);
+                continue;
+            }
+            const ownerGeneration = record.ownerGeneration;
+            record.attempts.set(write.mutationId, { write });
+            follower.sending = write.mutationId;
+            let failure: unknown;
+            try {
+                const response = await follower.source.client.saveUserSetting(
+                    write.key,
+                    { value: write.value, mutationId: write.mutationId },
+                    { signal: follower.signal },
+                );
+                if (record.ownerGeneration === ownerGeneration && record.support === "supported") {
+                    settingTake(record, response.setting);
+                    attemptSettle(connectionId, record, write.mutationId);
+                    commit(connectionId);
+                }
+                continue;
+            } catch (error) {
+                failure = error;
+            } finally {
+                if (follower.sending === write.mutationId) delete follower.sending;
+            }
+            if (follower.signal.aborted) return;
+            if (record.ownerGeneration !== ownerGeneration) continue;
+            const kind = writeFailureOf(failure);
+            if (kind === "unsupported") {
+                supportLose(connectionId, record);
+                commit(connectionId);
+                return;
+            }
+            const attempt = record.attempts.get(write.mutationId);
+            if (!attempt) continue;
+            if (kind === "refused") {
+                record.attempts.delete(write.mutationId);
+                record.saveError = happyAgentUserError(failure);
+                commit(connectionId);
+                once.settled(connectionId, write, { type: "failed", error: record.saveError });
+                continue;
+            }
+            attempt.failure = failure;
+            await settingsRead(connectionId, follower).catch(() => undefined);
         }
     };
     const settingsRead = async (connectionId: string, follower: Follower): Promise<void> => {
@@ -544,24 +792,27 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
         },
         choicesRead: (connectionId: string): T =>
             snapshot.connections.get(connectionId)?.choices ?? options.empty,
-        choicesUpdate(connectionId: string, chosen: T): void {
-            if (connectionId.length === 0) return;
+        /** Records the person's choices for one connection; answers with the changes it queued. */
+        choicesUpdate(connectionId: string, chosen: T): readonly HappyAgentUserSettingsWrite[] {
+            if (connectionId.length === 0) return [];
             const record = recordEnsure(connectionId);
             const current = choicesOf(record);
-            if (options.equal(current, chosen) && !record.saveError) return;
+            if (options.equal(current, chosen) && !record.saveError) return [];
             delete record.saveError;
             if (record.support !== "supported") record.device = chosen;
+            const queued: HappyAgentUserSettingsWrite[] = [];
             if (record.support !== "unsupported") {
                 const previous = options.encode(current),
                     next = options.encode(chosen);
                 for (const key of new Set([...previous.keys(), ...next.keys()])) {
                     const value = next.get(key) ?? null;
-                    if (JSON.stringify(previous.get(key) ?? null) !== JSON.stringify(value))
-                        writeQueue(record, key, value);
+                    if (!valueSame(previous.get(key) ?? null, value))
+                        queued.push(writeQueue(connectionId, record, key, value));
                 }
             }
             commit(connectionId);
             flushStart(connectionId);
+            return queued;
         },
         /**
          * Erases everything kept for one connection: its last known settings,
@@ -570,7 +821,10 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
          */
         connectionForget(connectionId: string): void {
             followers.get(connectionId)?.stop();
-            if (!records.delete(connectionId)) return;
+            const record = records.get(connectionId);
+            if (!record) return;
+            records.delete(connectionId);
+            writesSettle(connectionId, record, { type: "withdrawn", reason: "ownerChanged" });
             commit(connectionId);
         },
         connectionFollow(connectionId: string, source: HappyAgentUserSettingsSource) {
