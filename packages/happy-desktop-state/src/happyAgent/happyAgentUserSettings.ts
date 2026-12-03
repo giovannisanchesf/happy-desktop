@@ -572,11 +572,15 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
         ).finally(() => {
             follower.flushing = false;
             const record = records.get(connectionId);
+            // A `writeOnce` request can end, and hand itself over, after the run
+            // has no more to do but before it lets go; that call was turned away
+            // as the run was still going, so its read-back starts here.
             if (
                 followers.get(connectionId) === follower &&
                 !follower.signal.aborted &&
                 record?.support === "supported" &&
-                record.writes.size > 0
+                (record.writes.size > 0 ||
+                    [...record.attempts.values()].some(({ ended }) => ended !== undefined))
             )
                 flushStart(connectionId);
         });

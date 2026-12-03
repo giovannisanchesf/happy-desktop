@@ -873,6 +873,132 @@ it("withdraws a change whose request is out when the connection is forgotten", a
     expect(requests).toHaveLength(1);
 });
 
+/** Lets `count` turns of the microtask queue pass. */
+async function turns(count: number): Promise<void> {
+    for (let turn = 0; turn < count; turn++) await Promise.resolve();
+}
+
+/**
+ * A window whose first request to save ends, without reaching the daemon,
+ * when `end` is called; `reads` wraps what the window's settings reads do.
+ */
+function windowEndingFirstSave(
+    daemon: FakeHappyAgentDaemon,
+    reads: (
+        read: () => ReturnType<HappyAgentClient["getUserSettings"]>,
+    ) => ReturnType<HappyAgentClient["getUserSettings"]> = (read) => read(),
+) {
+    let end!: () => void;
+    const ended = new Promise<void>((resolve) => {
+        end = resolve;
+    });
+    const { client: counted, requests } = clientCounted(daemon, async () => {
+        await ended;
+        throw new TypeError("The request was aborted.");
+    });
+    const client = {
+        ...counted,
+        getUserSettings: (...args: Parameters<HappyAgentClient["getUserSettings"]>) =>
+            reads(() => daemon.client.getUserSettings(...args)),
+    } as HappyAgentClient;
+    return { end: () => end(), requests, ...windowOpen(daemon, { client }) };
+}
+
+it("reads back a change whose request ended while the follower that took over was letting go", async () => {
+    // The request ends a varying number of turns after the new follower's
+    // first read is answered, so one ending lands after that follower ran out
+    // of work and before it let go of its run.
+    const unsettled: { delay: number; saving: boolean }[] = [];
+    for (let delay = 0; delay < 40; delay++) {
+        const daemon = daemonOpen("alice");
+        let afterRead = false;
+        let ending: () => void = () => undefined;
+        const window = windowEndingFirstSave(daemon, async (read) => {
+            const answer = await read();
+            if (afterRead) {
+                afterRead = false;
+                void turns(delay).then(ending);
+            }
+            return answer;
+        });
+        ending = window.end;
+        const { follow, requests, store } = window;
+        await vi.waitFor(() => expect(away(store).ready).toBe(true));
+        const archiving = store.agentsArchivedUpdate(CONNECTION, [ALPHA], true);
+        await vi.waitFor(() => expect(requests).toHaveLength(1));
+        const readsBefore = daemon.callCount("getUserSettings");
+        afterRead = true;
+        follow();
+
+        const outcome = await Promise.race([
+            archiving,
+            new Promise<"stuck">((resolve) => setTimeout(() => resolve("stuck"), 500)),
+        ]);
+        if (outcome === "stuck") {
+            unsettled.push({ delay, saving: away(store).saving });
+            continue;
+        }
+        expect(outcome.get(ALPHA)).toMatchObject({ type: "failed" });
+        expect(away(store).saving).toBe(false);
+        expect(requests).toHaveLength(1);
+        // The new follower's own read, and the read-back that settled it.
+        expect(daemon.callCount("getUserSettings") - readsBefore).toBe(2);
+    }
+    expect(unsettled).toEqual([]);
+});
+
+it("waits out a read-back that cannot read the settings, without going round", async () => {
+    const daemon = daemonOpen("alice");
+    let failing = false;
+    let reads = 0;
+    const { end, follow, requests, store } = windowEndingFirstSave(daemon, (read) => {
+        reads++;
+        return failing ? Promise.reject(new TypeError("The settings could not be read.")) : read();
+    });
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+    const archiving = store.agentsArchivedUpdate(CONNECTION, [ALPHA], true);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    await followAfresh(daemon, follow);
+
+    failing = true;
+    const readsBefore = reads;
+    end();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // One read, then the back-off.
+    expect(reads - readsBefore).toBe(1);
+    expect(away(store).saving).toBe(true);
+    failing = false;
+
+    expect((await archiving).get(ALPHA)).toMatchObject({ type: "failed" });
+    expect(away(store).saving).toBe(false);
+    expect(requests).toHaveLength(1);
+});
+
+it("stops reading back, without going round, once it finds someone else signed in", async () => {
+    const daemon = daemonOpen("alice");
+    const { end, follow, requests, store } = windowEndingFirstSave(daemon);
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+    const archiving = store.agentsArchivedUpdate(CONNECTION, [ALPHA], true);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    await followAfresh(daemon, follow);
+
+    // Bob is signed in before the window hears of it.
+    daemon.profileSet({ userId: "bob" });
+    const profiles = daemon.callCount("getProfile");
+    end();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // One read-back found Bob; nothing more is read or sent until the window learns.
+    expect(daemon.callCount("getProfile") - profiles).toBe(1);
+    expect(away(store).saving).toBe(true);
+
+    daemon.daemonReplace();
+    expect(await archiving).toEqual(
+        new Map([[ALPHA, { type: "withdrawn", reason: "ownerChanged" }]]),
+    );
+    expect(away(store).saving).toBe(false);
+    expect(requests).toHaveLength(1);
+});
+
 it("drops what a full read begun after it no longer holds", async () => {
     const daemon = daemonOpen("alice");
     let forget = false;
