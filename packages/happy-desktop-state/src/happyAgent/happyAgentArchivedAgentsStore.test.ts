@@ -5,6 +5,7 @@ import {
 } from "@slopus/happy-agent-client";
 import { afterEach, expect, it, vi } from "vitest";
 import { connectHappyAgent } from "../happyAgentConnection/connectHappyAgent.js";
+import type { HappyAgentSync } from "../happyAgentConnection/happyAgentSync.js";
 import type { HappyAgentConnection } from "../happyAgentConnection/types.js";
 import {
     fakeHappyAgentDaemonCreate,
@@ -65,6 +66,10 @@ function clientCounted(
 function readHeld(daemon: FakeHappyAgentDaemon) {
     let armed = false;
     let answered = false;
+    let heard!: () => void;
+    const heldNow = new Promise<void>((resolve) => {
+        heard = resolve;
+    });
     let release!: () => void;
     const released = new Promise<void>((resolve) => {
         release = resolve;
@@ -74,12 +79,15 @@ function readHeld(daemon: FakeHappyAgentDaemon) {
             armed = true;
         },
         answered: () => answered,
+        /** Resolves the moment the armed read is answered and held. */
+        held: () => heldNow,
         release: () => release(),
         async getUserSettings(...args: Parameters<HappyAgentClient["getUserSettings"]>) {
             const answer = await daemon.client.getUserSettings(...args);
             if (!armed) return answer;
             armed = false;
             answered = true;
+            heard();
             await released;
             return answer;
         },
@@ -112,16 +120,16 @@ function windowOpen(
         ...(options.persistence ? { persistence: options.persistence } : {}),
         ...(options.now ? { now: options.now } : {}),
     });
-    const follow = (): void => {
+    const follow = (seen: (sync: HappyAgentSync) => HappyAgentSync = (sync) => sync): void => {
         stops.push(
             owned.connectionFollow(CONNECTION, {
                 client: options.client ?? daemon.client,
-                sync: connection.sync,
+                sync: seen(connection.sync),
             }),
         );
     };
     if (options.following !== false) follow();
-    return { store: owned.store, follow };
+    return { store: owned.store, follow, forget: owned.connectionForget };
 }
 
 const away = (store: HappyAgentArchivedAgentsStore) =>
@@ -669,7 +677,8 @@ it("keeps a change made on an answered one through a reconnect's bootstrap serve
     await vi.waitFor(() => expect(answered).toBe(true));
     releaseSave();
     expect(await archiving).toEqual(new Map([[ALPHA, { type: "saved" }]]));
-    // Brought back before the bootstrap arrives: it waits for the connection.
+    // Brought back before the bootstrap arrives. The connection stays online
+    // here, so it goes at once, and the older bootstrap lands after it.
     const restoring = store.agentsArchivedUpdate(CONNECTION, [ALPHA], false);
     await new Promise((resolve) => setTimeout(resolve, 20));
     releaseBootstrap();
@@ -678,6 +687,190 @@ it("keeps a change made on an answered one through a reconnect's bootstrap serve
     expect(heldValue(daemon, ALPHA)).toBeNull();
     expect(away(store).agents.size).toBe(0);
     expect(requests).toHaveLength(2);
+});
+
+/**
+ * A window whose first request to save is held until `finish` says how it
+ * ends: without reaching the daemon, applied with its answer lost, or applied
+ * and answered late.
+ */
+function windowHoldingFirstSave(
+    daemon: FakeHappyAgentDaemon,
+    late: () => ReturnType<HappyAgentClient["saveUserSetting"]> | undefined = () => undefined,
+) {
+    let finish!: (end: "unapplied" | "answerLost" | "answeredLate") => void;
+    const ended = new Promise<"unapplied" | "answerLost" | "answeredLate">((resolve) => {
+        finish = resolve;
+    });
+    let first = true;
+    const { client, requests } = clientCounted(daemon, async (...args) => {
+        if (!first) return daemon.client.saveUserSetting(...args);
+        first = false;
+        const end = await ended;
+        if (end === "unapplied") throw new TypeError("The request was aborted.");
+        // A late answer of the test's own stands for a daemon this one is not.
+        const answered = end === "answeredLate" ? late() : undefined;
+        if (answered) return answered;
+        const answer = await daemon.client.saveUserSetting(...args);
+        if (end === "answerLost") throw new TypeError("The request timed out.");
+        return answer;
+    });
+    return { finish, requests, ...windowOpen(daemon, { client }) };
+}
+
+/** A follower's view of the connection that never sees ALPHA's settings change. */
+function echoless(sync: HappyAgentSync): HappyAgentSync {
+    return {
+        health: () => sync.health(),
+        async *follow(options) {
+            for await (const input of sync.follow(options))
+                if (
+                    !(
+                        input.kind === "update" &&
+                        input.update.kind === "event" &&
+                        input.update.event.type === "user_settings.updated" &&
+                        input.update.event.payload.setting.key === keyOf(ALPHA)
+                    )
+                )
+                    yield input;
+        },
+    };
+}
+
+/** Follows the connection afresh and waits until the new follower has read the settings. */
+async function followAfresh(
+    daemon: FakeHappyAgentDaemon,
+    follow: (seen?: (sync: HappyAgentSync) => HappyAgentSync) => void,
+    seen?: (sync: HappyAgentSync) => HappyAgentSync,
+): Promise<void> {
+    const reads = daemon.callCount("getUserSettings");
+    follow(seen);
+    await vi.waitFor(() => expect(daemon.callCount("getUserSettings")).toBeGreaterThan(reads));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+}
+
+it("hands a change whose request outlived its follower to the one that took over", async () => {
+    const daemon = daemonOpen("alice");
+    const { finish, follow, requests, store } = windowHoldingFirstSave(daemon);
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+    const archiving = store.agentsArchivedUpdate(CONNECTION, [ALPHA], true);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+
+    // A new follower takes the connection and reads everything while the
+    // request is still out; that read cannot answer for it.
+    await followAfresh(daemon, follow);
+    expect(away(store).saving).toBe(true);
+    // The request then ends without reaching the daemon.
+    finish("unapplied");
+
+    expect((await archiving).get(ALPHA)).toMatchObject({
+        type: "failed",
+        error: { message: "The request was aborted." },
+    });
+    expect(away(store)).toMatchObject({ saving: false, agents: new Set() });
+    expect(requests).toHaveLength(1);
+});
+
+it("hands it over too when its request ends before the new follower is ready", async () => {
+    const daemon = daemonOpen("alice");
+    const read = readHeld(daemon);
+    const { client, requests } = clientCounted(daemon, async () => {
+        // The request ends, without reaching the daemon, while the new
+        // follower's first read is still out.
+        await read.held();
+        throw new TypeError("The request was aborted.");
+    });
+    const { follow, store } = windowOpen(daemon, {
+        client: { ...client, getUserSettings: read.getUserSettings } as HappyAgentClient,
+    });
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+    const archiving = store.agentsArchivedUpdate(CONNECTION, [ALPHA], true);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+
+    read.arm();
+    follow();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    read.release();
+
+    expect((await archiving).get(ALPHA)).toMatchObject({ type: "failed" });
+    expect(away(store)).toMatchObject({ saving: false, agents: new Set() });
+    expect(requests).toHaveLength(1);
+});
+
+it("confirms a handed-over change that applied, with its echo missed, by reading its key back", async () => {
+    const daemon = daemonOpen("alice");
+    const { finish, follow, requests, store } = windowHoldingFirstSave(daemon);
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+    const archiving = store.agentsArchivedUpdate(CONNECTION, [ALPHA], true);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+
+    await followAfresh(daemon, follow, echoless);
+    // It applies, but its answer is lost and the new follower never sees its echo.
+    finish("answerLost");
+
+    expect(await archiving).toEqual(new Map([[ALPHA, { type: "saved" }]]));
+    expect(away(store)).toMatchObject({ saving: false, agents: new Set([ALPHA]) });
+    expect(heldValue(daemon, ALPHA)).toEqual({ archived: true });
+    expect(requests).toHaveLength(1);
+});
+
+it("takes a late answer to a request that outlived its follower", async () => {
+    const daemon = daemonOpen("alice");
+    const { finish, follow, requests, store } = windowHoldingFirstSave(daemon);
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+    const archiving = store.agentsArchivedUpdate(CONNECTION, [ALPHA], true);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+
+    await followAfresh(daemon, follow, echoless);
+    finish("answeredLate");
+
+    expect(await archiving).toEqual(new Map([[ALPHA, { type: "saved" }]]));
+    expect(away(store)).toMatchObject({ saving: false, agents: new Set([ALPHA]) });
+    expect(requests).toHaveLength(1);
+});
+
+it("withdraws a change whose request outlived its follower when the person changes, taking nothing of theirs", async () => {
+    const daemon = daemonOpen("alice");
+    // Alice's late answer names a version this daemon never stored.
+    const { finish, follow, requests, store } = windowHoldingFirstSave(daemon, async () => ({
+        setting: {
+            key: keyOf(ALPHA),
+            value: { archived: true },
+            updatedAt: Date.now(),
+            version: "ffffffff-ffff-7fff-bfff-ffffffffffff",
+        },
+    }));
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+    const archiving = store.agentsArchivedUpdate(CONNECTION, [ALPHA], true);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+
+    // The connection is followed afresh as Bob.
+    daemon.profileSet({ userId: "bob" });
+    await followAfresh(daemon, follow);
+    expect(await archiving).toEqual(
+        new Map([[ALPHA, { type: "withdrawn", reason: "ownerChanged" }]]),
+    );
+    finish("answeredLate");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(away(store)).toMatchObject({ saving: false, agents: new Set() });
+    expect(requests).toHaveLength(1);
+});
+
+it("withdraws a change whose request is out when the connection is forgotten", async () => {
+    const daemon = daemonOpen("alice");
+    const { finish, forget, requests, store } = windowHoldingFirstSave(daemon);
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+    const archiving = store.agentsArchivedUpdate(CONNECTION, [ALPHA], true);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+
+    forget(CONNECTION);
+    expect(await archiving).toEqual(
+        new Map([[ALPHA, { type: "withdrawn", reason: "ownerChanged" }]]),
+    );
+    finish("answerLost");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(away(store)).toMatchObject({ saving: false, agents: new Set() });
+    expect(requests).toHaveLength(1);
 });
 
 it("drops what a full read begun after it no longer holds", async () => {

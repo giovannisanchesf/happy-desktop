@@ -35,6 +35,8 @@ export interface HappyAgentArchivedAgentsConnection {
      * it was, or kept on this device for a daemon without user settings.
      */
     readonly ready: boolean;
+    /** Whether a change is still waiting to go or waiting for its answer. */
+    readonly saving: boolean;
 }
 export interface HappyAgentArchivedAgentsSnapshot {
     readonly connections: ReadonlyMap<string, HappyAgentArchivedAgentsConnection>;
@@ -68,7 +70,11 @@ export interface HappyAgentArchivedAgentsStoreOptions {
 }
 
 const NO_AGENTS: ReadonlySet<HappyAgentSessionId> = new Set();
-const CONNECTION_DEFAULT: HappyAgentArchivedAgentsConnection = { agents: NO_AGENTS, ready: false };
+const CONNECTION_DEFAULT: HappyAgentArchivedAgentsConnection = {
+    agents: NO_AGENTS,
+    ready: false,
+    saving: false,
+};
 const EMPTY: HappyAgentArchivedAgentsSnapshot = { connections: new Map() };
 const UNLISTED: HappyAgentArchivedAgentOutcome = { type: "withdrawn", reason: "notAdmitted" };
 
@@ -176,9 +182,12 @@ export function happyAgentArchivedAgentsStoreOwnedCreate(
                     const ready = entry.support !== "unknown";
                     connections.set(
                         id,
-                        prior && prior.ready === ready && agentsEqual(prior.agents, entry.choices)
+                        prior &&
+                            prior.ready === ready &&
+                            prior.saving === entry.saving &&
+                            agentsEqual(prior.agents, entry.choices)
                             ? prior
-                            : { agents: entry.choices, ready },
+                            : { agents: entry.choices, ready, saving: entry.saving },
                     );
                 }
                 snapshot = { connections };

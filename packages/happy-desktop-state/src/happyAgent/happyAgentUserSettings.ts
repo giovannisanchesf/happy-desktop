@@ -634,8 +634,9 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
     /**
      * `writeOnce`: sends each waiting change once, oldest first, and only while
      * it still stands on what the daemon holds. A request that ends without an
-     * answer is never sent again: its key is read back, and what the daemon
-     * holds then settles the change.
+     * answer is never sent again: before anything else goes, every such change
+     * — this follower's own, or one a follower before it left behind when it
+     * stopped — is settled by reading its key back.
      */
     const flushOnce = async (
         connectionId: string,
@@ -645,11 +646,67 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
         while (
             !follower.signal.aborted &&
             follower.online &&
-            (!options.requireOwnerIdentity || follower.ownerConfirmed) &&
             followers.get(connectionId) === follower
         ) {
             const record = records.get(connectionId);
             if (!record || record.support !== "supported") return;
+            const ownerGeneration = record.ownerGeneration;
+            // Reading back checks who is signed in on its own, so it does not
+            // wait for the follower to confirm the person again.
+            const unanswered = [...record.attempts]
+                .filter(([, attempt]) => attempt.ended !== undefined)
+                .map(([mutationId]) => mutationId);
+            if (unanswered.length > 0) {
+                // Only these keys are read back, and only a version newer than
+                // the one held is taken. The follower's own state is left alone:
+                // confirming the person again, or putting a whole read in place,
+                // would turn away or overwrite a change arriving meanwhile.
+                const answer = await happyAgentSyncRead(
+                    follower.signal,
+                    async () => {
+                        const owner = options.requireOwnerIdentity
+                            ? (await follower.source.client.getProfile({ signal: follower.signal }))
+                                  .profile.userId
+                            : record.owner;
+                        try {
+                            const response = await follower.source.client.getUserSettings({
+                                signal: follower.signal,
+                            });
+                            return { owner, settings: response.settings };
+                        } catch (error) {
+                            if (error instanceof HappyAgentApiError && error.status === 404)
+                                return { owner, settings: undefined };
+                            throw error;
+                        }
+                    },
+                    () => undefined,
+                ).catch(() => undefined);
+                if (!answer || follower.signal.aborted) return;
+                if (record.ownerGeneration !== ownerGeneration || record.support !== "supported")
+                    continue;
+                if (answer.owner !== record.owner) {
+                    // Someone else is signed in now. Nothing more goes, and
+                    // nothing read for them is taken, until the follower reads
+                    // who it is and settles what was left for the person before.
+                    follower.ownerConfirmed = false;
+                    commit(connectionId);
+                    return;
+                }
+                if (answer.settings === undefined) {
+                    supportLose(connectionId, record);
+                    commit(connectionId);
+                    return;
+                }
+                for (const mutationId of unanswered) {
+                    const key = record.attempts.get(mutationId)?.write.key;
+                    const read = answer.settings.find((setting) => setting.key === key);
+                    if (read) settingTake(record, read);
+                    attemptSettle(connectionId, record, mutationId);
+                }
+                commit(connectionId);
+                continue;
+            }
+            if (options.requireOwnerIdentity && !follower.ownerConfirmed) return;
             const write = record.writes.values().next().value;
             if (!write) return;
             record.writes.delete(write.key);
@@ -667,14 +724,11 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
                 once.settled(connectionId, write, unsent);
                 continue;
             }
-            const ownerGeneration = record.ownerGeneration;
             const attempt: {
                 readonly write: HappyAgentUserSettingsWrite;
                 ended?: number;
                 failure?: unknown;
-            } = {
-                write,
-            };
+            } = { write };
             record.attempts.set(write.mutationId, attempt);
             let response: Awaited<ReturnType<HappyAgentClient["saveUserSetting"]>> | undefined;
             let failure: unknown;
@@ -691,8 +745,8 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
             } catch (error) {
                 failure = error;
             }
-            // Marked even when the window stopped following, so a full read
-            // begun after this moment can still settle it.
+            // Marked even when the window stopped following, so whoever follows
+            // now reads it back, and a full read begun after can settle it.
             attempt.ended = ++record.moment;
             if (response) {
                 if (record.ownerGeneration === ownerGeneration && record.support === "supported") {
@@ -702,7 +756,14 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
                 }
                 continue;
             }
-            if (follower.signal.aborted) return;
+            attempt.failure = failure;
+            if (follower.signal.aborted) {
+                // This follower stopped while the request was out: the one
+                // following the connection now, if any, reads it back, whether
+                // it is ready already or only once it is.
+                flushStart(connectionId);
+                return;
+            }
             if (record.ownerGeneration !== ownerGeneration) continue;
             const kind = writeFailureOf(failure);
             if (kind === "unsupported") {
@@ -710,59 +771,11 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
                 commit(connectionId);
                 return;
             }
-            if (!record.attempts.has(write.mutationId)) continue;
-            if (kind === "refused") {
-                record.attempts.delete(write.mutationId);
+            if (kind === "refused" && record.attempts.delete(write.mutationId)) {
                 record.saveError = happyAgentUserError(failure);
                 commit(connectionId);
                 once.settled(connectionId, write, { type: "failed", error: record.saveError });
-                continue;
             }
-            attempt.failure = failure;
-            // Only this key is read back, and only a version newer than the one
-            // held is taken. The follower's own state is left alone: confirming
-            // the person again, or putting a whole read in place, would turn away
-            // or overwrite a change that arrives while this read is out.
-            const answer = await happyAgentSyncRead(
-                follower.signal,
-                async () => {
-                    const owner = options.requireOwnerIdentity
-                        ? (await follower.source.client.getProfile({ signal: follower.signal }))
-                              .profile.userId
-                        : record.owner;
-                    try {
-                        const response = await follower.source.client.getUserSettings({
-                            signal: follower.signal,
-                        });
-                        return { owner, settings: response.settings };
-                    } catch (error) {
-                        if (error instanceof HappyAgentApiError && error.status === 404)
-                            return { owner, settings: undefined };
-                        throw error;
-                    }
-                },
-                () => undefined,
-            ).catch(() => undefined);
-            if (!answer || follower.signal.aborted) return;
-            if (record.ownerGeneration !== ownerGeneration || record.support !== "supported")
-                continue;
-            if (answer.owner !== record.owner) {
-                // Someone else is signed in now. Nothing more goes, and nothing
-                // read for them is taken, until the follower reads who it is and
-                // settles what was left for the person before.
-                follower.ownerConfirmed = false;
-                commit(connectionId);
-                return;
-            }
-            if (answer.settings === undefined) {
-                supportLose(connectionId, record);
-                commit(connectionId);
-                return;
-            }
-            const read = answer.settings.find((setting) => setting.key === write.key);
-            if (read) settingTake(record, read);
-            attemptSettle(connectionId, record, write.mutationId);
-            commit(connectionId);
         }
     };
     const settingsRead = async (connectionId: string, follower: Follower): Promise<void> => {
