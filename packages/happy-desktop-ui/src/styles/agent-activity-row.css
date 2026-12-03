@@ -594,3 +594,105 @@
     white-space: nowrap;
     font-family: var(--happy-font-mono);
 }
+
+/*
+ * What one agent handed another: its short text, line by line, on the column
+ * the row's verb starts on (the 14px glyph and its 6px gap). When it was sent
+ * and "Show full message" overlay the end of its last line on hover, behind
+ * the same surface veil a focused row's time uses, so they take no line of
+ * their own and revealing them moves nothing. `conversationRowHeight` lays
+ * out the same lines: 4px above, 13/18 text, and the open message 4px under.
+ */
+.happy-agent-activity__brief {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    padding-left: 20px;
+    font-family: var(--happy-font-ui);
+    font-size: 13px;
+    line-height: 18px;
+    color: var(--text-secondary);
+}
+
+/* A tool row stacks its parts with no gap; a message row with 4px already. */
+.happy-agent-activity-row[data-kind="tool"] .happy-agent-activity__brief {
+    margin-top: 4px;
+}
+
+.happy-agent-activity__brief-lines {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.happy-agent-activity__brief-line {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: break-word;
+}
+
+.happy-agent-activity__brief-actions {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    height: 18px;
+    padding-left: 32px;
+    background: linear-gradient(90deg, transparent 0, var(--surface) 32px);
+    opacity: 0;
+    transition: opacity 100ms ease;
+}
+
+.happy-agent-activity-row:hover .happy-agent-activity__brief-actions,
+.happy-agent-activity-row:focus-within .happy-agent-activity__brief-actions,
+.happy-agent-activity__brief[data-expanded] .happy-agent-activity__brief-actions {
+    opacity: 1;
+}
+
+/* Its time sits in the group, not over the header as a focused row's does. */
+.happy-agent-activity-row[data-treatment]
+    .happy-agent-activity__brief-actions
+    .happy-agent-activity__time {
+    position: static;
+    width: auto;
+    height: auto;
+    padding: 0;
+    background: none;
+    opacity: 1;
+}
+
+.happy-agent-activity__brief-toggle {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 2px;
+    height: 18px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    font-family: var(--happy-font-ui);
+    font-size: 13px;
+    line-height: 18px;
+    color: var(--text-secondary);
+    appearance: none;
+    cursor: pointer;
+}
+
+.happy-agent-activity__brief-toggle:hover {
+    color: var(--text);
+}
+
+.happy-agent-activity__brief-toggle:focus-visible {
+    border-radius: var(--happy-radius-sm);
+    outline: 2px solid var(--radio-active);
+    outline-offset: 1px;
+}
+
+.happy-agent-activity__brief-body {
+    margin-top: 4px;
+}
