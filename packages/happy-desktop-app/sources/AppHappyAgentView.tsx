@@ -3553,6 +3553,24 @@ function sharedBotSidebarItems(
 }
 
 /**
+ * The project or worktree a top-level session is listed in, by the session's
+ * id; nothing for an id that names no such session.
+ */
+function sessionGroupFind(
+    projects: readonly HappyAgentProjectGroup[],
+    sessionId: string,
+): string | undefined {
+    for (const project of projects) {
+        if (project.conversations.some((conversation) => conversation.id === sessionId))
+            return project.id;
+        for (const worktree of project.worktrees)
+            if (worktree.conversations.some((conversation) => conversation.id === sessionId))
+                return worktree.id;
+    }
+    return undefined;
+}
+
+/**
  * Where selecting one of a Happy Agent's sidebar rows goes: the group it addresses and the
  * conversation that opens there, if any. Nothing for a bot still being made.
  */
@@ -3571,6 +3589,10 @@ function rowDestination(
     // A bot still being made has no conversation to go to yet. The
     // window follows it on its own the moment the host answers.
     if (happyAgent.botsCreating?.some((entry) => entry.workspaceId === rowId)) return undefined;
+    // A project's or a worktree's session has a row of its own only under
+    // Archived, named by the session: it opens in the place it is in.
+    const session = sessionGroupFind(happyAgent.projects, rowId);
+    if (session) return { groupId: session, chatId: rowId };
     return {
         groupId: rowId,
         // A workspace that has not recorded where this project was

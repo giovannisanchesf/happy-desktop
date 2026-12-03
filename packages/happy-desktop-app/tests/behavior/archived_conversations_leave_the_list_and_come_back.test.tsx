@@ -74,6 +74,7 @@ const TASK_AGENT = "klaunchagent";
 const CHECKLIST_AGENT = "kchecklistagent";
 const BOT_AGENT = "kwriteragent";
 const FIX_SESSION = "kfixsession";
+const ROOT_SESSION = "krootsession";
 
 const BOT: HappyAgentBot = {
     id: "bot_writer" as HappyAgentBotId,
@@ -143,7 +144,8 @@ const PROJECTS: readonly HappyAgentProjectGroup[] = [
         ],
         activity: "idle",
         updatedAt: 1_763_999_000_000,
-        conversations: [],
+        // A session in the project's own checkout, beside its worktrees.
+        conversations: [conversation(ROOT_SESSION, "Root notes")],
     },
 ];
 
@@ -203,6 +205,8 @@ function view(daemon: FakeHappyAgentDaemon) {
         botArchive: vi.fn(() => Promise.resolve()),
         worktreeArchive: vi.fn(() => Promise.resolve()),
     };
+    // What pointing at a row loads ahead: the conversation it would open.
+    const conversationPrefetch = vi.fn();
     const entry: AppHappyAgentEntry = {
         bots: [BOT],
         tasks: [TASK],
@@ -227,7 +231,7 @@ function view(daemon: FakeHappyAgentDaemon) {
                 subscribe: () => () => undefined,
                 [Symbol.dispose]: () => undefined,
             } as unknown as HappyAgentModelStore,
-            workspace: workspace(lifecycle),
+            workspace: workspace({ ...lifecycle, conversationPrefetch }),
         },
         status: "connected",
     };
@@ -271,7 +275,14 @@ function view(daemon: FakeHappyAgentDaemon) {
                 true,
             ),
         );
-    return { ...rendered, lifecycle, onChatSelect, ready, store: archived.store };
+    return {
+        ...rendered,
+        conversationPrefetch,
+        lifecycle,
+        onChatSelect,
+        ready,
+        store: archived.store,
+    };
 }
 
 /** Each section's heading, or null for the first group, with the rows under it. */
@@ -451,4 +462,36 @@ it("mirrors a bot put away elsewhere and brings it back, without offering to put
     fireEvent.click(within(row(container, "ws_writer")).getByLabelText("Restore Writer"));
     expect(section(container, "Bots")?.rows).toEqual(["local/ws_writer"]);
     await vi.waitFor(() => expect(heldValue(daemon, BOT_AGENT)).toBeNull());
+});
+
+it("opens a session put away from Archived in the place it is in, a worktree's or its project's", async () => {
+    const daemon = daemonOpen();
+    const { container, conversationPrefetch, onChatSelect, ready } = view(daemon);
+    await ready();
+    // Where each opens while still listed: through its worktree's row, and
+    // its project's row, which opens the project's own session.
+    fireEvent.click(row(container, "wt_fix"));
+    expect(onChatSelect).toHaveBeenLastCalledWith("local", "wt_fix", FIX_SESSION);
+    fireEvent.click(row(container, "prj_one"));
+    expect(onChatSelect).toHaveBeenLastCalledWith("local", "prj_one", ROOT_SESSION);
+
+    await elsewhere(daemon, FIX_SESSION, true);
+    await elsewhere(daemon, ROOT_SESSION, true);
+    await vi.waitFor(() =>
+        expect(section(container, "Archived · 2")?.rows).toEqual([
+            `local/${ROOT_SESSION}`,
+            `local/${FIX_SESSION}`,
+        ]),
+    );
+
+    // Under Archived each still opens in its own place, never as a place of its own.
+    fireEvent.click(row(container, FIX_SESSION));
+    expect(onChatSelect).toHaveBeenLastCalledWith("local", "wt_fix", FIX_SESSION);
+    fireEvent.click(row(container, ROOT_SESSION));
+    expect(onChatSelect).toHaveBeenLastCalledWith("local", "prj_one", ROOT_SESSION);
+    // And pointing at one loads that same conversation ahead.
+    conversationPrefetch.mockClear();
+    fireEvent.pointerDown(row(container, FIX_SESSION));
+    fireEvent.pointerDown(row(container, ROOT_SESSION));
+    expect(conversationPrefetch.mock.calls).toEqual([[FIX_SESSION], [ROOT_SESSION]]);
 });
