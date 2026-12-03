@@ -1,4 +1,5 @@
 import type { UserSettingValue } from "@slopus/happy-agent-client";
+import type { UserError } from "../types.js";
 import type { HappyAgentSessionId } from "./happyAgentTypes.js";
 import {
     happyAgentUserSettingsCreate,
@@ -37,6 +38,8 @@ export interface HappyAgentArchivedAgentsConnection {
     readonly ready: boolean;
     /** Whether a change is still waiting to go or waiting for its answer. */
     readonly saving: boolean;
+    /** Why the last change here did not apply, until the person's next one. */
+    readonly saveError?: UserError;
 }
 export interface HappyAgentArchivedAgentsSnapshot {
     readonly connections: ReadonlyMap<string, HappyAgentArchivedAgentsConnection>;
@@ -185,9 +188,15 @@ export function happyAgentArchivedAgentsStoreOwnedCreate(
                         prior &&
                             prior.ready === ready &&
                             prior.saving === entry.saving &&
+                            prior.saveError === entry.saveError &&
                             agentsEqual(prior.agents, entry.choices)
                             ? prior
-                            : { agents: entry.choices, ready, saving: entry.saving },
+                            : {
+                                  agents: entry.choices,
+                                  ready,
+                                  saving: entry.saving,
+                                  ...(entry.saveError ? { saveError: entry.saveError } : {}),
+                              },
                     );
                 }
                 snapshot = { connections };
@@ -252,3 +261,14 @@ export function happyAgentArchivedAgentsStoreOwnedCreate(
         connectionForget: driver.connectionForget,
     };
 }
+
+/**
+ * For a host that keeps no such record: nothing is put away, and every
+ * conversation asked about is `withdrawn` without a request.
+ */
+export const happyAgentArchivedAgentsStoreNoop: HappyAgentArchivedAgentsStore = {
+    get: () => EMPTY,
+    subscribe: () => () => undefined,
+    agentsArchivedUpdate: (_connectionId, agentIds) =>
+        Promise.resolve(new Map(agentIds.map((agentId) => [agentId, UNLISTED] as const))),
+};

@@ -316,6 +316,7 @@ export type {
 export * from "./happyAgent/happyAgentSidebarCollapseStore.js";
 export * from "./happyAgent/happyAgentAttentionStore.js";
 export * from "./happyAgent/happyAgentArchivedAgentsStore.js";
+export * from "./happyAgent/happyAgentArchivedAgentsListing.js";
 export * from "./happyAgent/happyAgentTaskSettingsStore.js";
 export type { HappyAgentAutoJoinSettingsStore } from "./happyAgent/happyAgentAutoJoinSettings.js";
 export * from "./happyAgent/happyAgentSurfaceSettingsStore.js";

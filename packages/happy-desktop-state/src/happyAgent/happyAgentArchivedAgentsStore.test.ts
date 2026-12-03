@@ -1117,3 +1117,23 @@ it("leaves the other preferences on their queue, which sends a change again", as
         (sent[0]!.args[1] as SaveUserSettingRequest).mutationId,
     );
 });
+
+it("says why a change did not apply beside what is put away, until the person's next change", async () => {
+    const daemon = daemonOpen("alice");
+    const { end, store } = windowEndingFirstSave(daemon);
+    await vi.waitFor(() => expect(away(store).ready).toBe(true));
+
+    const archiving = store.agentsArchivedUpdate(CONNECTION, [ALPHA], true);
+    expect(away(store).saveError).toBeUndefined();
+    end();
+    const outcome = (await archiving).get(ALPHA);
+    expect(outcome).toMatchObject({ type: "failed" });
+    // Read back, it never applied: the choice is what the daemon holds, and why is said.
+    expect(away(store)).toMatchObject({ saving: false, agents: new Set() });
+    expect(away(store).saveError).toBe(outcome?.type === "failed" ? outcome.error : undefined);
+
+    // The next change starts afresh.
+    const next = store.agentsArchivedUpdate(CONNECTION, [BETA], true);
+    expect(away(store).saveError).toBeUndefined();
+    expect((await next).get(BETA)).toMatchObject({ type: "failed" });
+});

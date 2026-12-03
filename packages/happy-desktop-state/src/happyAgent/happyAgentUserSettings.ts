@@ -385,20 +385,20 @@ export function happyAgentUserSettingsCreate<T>(options: Options<T>) {
             if (next && next.base === write.base)
                 record.writes.set(write.key, { ...next, base: held.version });
         }
-        options.writeOnce?.settled(
-            connectionId,
-            write,
-            saved
-                ? { type: "saved" }
-                : (held?.version ?? null) === write.base
-                  ? {
-                        type: "failed",
-                        error: happyAgentUserError(
-                            attempt.failure ?? new Error("The change was not saved."),
-                        ),
-                    }
-                  : { type: "superseded" },
-        );
+        const outcome: HappyAgentUserSettingsWriteOutcome = saved
+            ? { type: "saved" }
+            : (held?.version ?? null) === write.base
+              ? {
+                    type: "failed",
+                    error: happyAgentUserError(
+                        attempt.failure ?? new Error("The change was not saved."),
+                    ),
+                }
+              : { type: "superseded" };
+        // A change that never applied is said beside the choices, as a refused
+        // one is, until the person's next change; every caller commits after.
+        if (outcome.type === "failed") record.saveError = outcome.error;
+        options.writeOnce?.settled(connectionId, write, outcome);
     };
     /** Settles every `writeOnce` change still waiting or out on `record` alike, and drops them. */
     const writesSettle = (
